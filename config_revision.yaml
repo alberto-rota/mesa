@@ -1,0 +1,38 @@
+# Configuration for the revision experiments.
+#
+# Hyperparameters are kept at their published values so that the mask/google-32
+# arm reproduces the original setting; only the items that were broken or
+# unspecified are changed, and each change is noted below.
+
+# --- Architecture (unchanged from the published config) ---
+attention_resc: 2
+clinical_encoding_dim: 4
+clinical_features: true
+dropout: 0.25
+num_heads: 4
+
+# clinical_input_dim is now derived at runtime from the dataset rather than
+# hardcoded to 4: the four clinical variables are accompanied by four
+# missing-value indicators, giving 8.
+
+# --- Optimisation (unchanged except where noted) ---
+batch_size: 2
+accumulation_steps: 16      # effective batch size 32, as published
+learning_rate: 0.0001
+loss_function: "WBCE"
+optimizer: "adamW"
+weight_decay: 1.0e-6
+grad_clip: 1.0              # new: engine.py claimed clipping but never applied it
+
+# The published config shipped epochs: 1 as a placeholder. Early stopping on
+# validation AUC decides the real length.
+epochs: 300
+early_stopping_patience: 70
+
+# A single cosine schedule replaces the previous ReduceLROnPlateau and StepLR
+# that were both stepped against the same optimizer.
+scheduler_type: "cosine"
+
+# --- Evaluation ---
+bootstrap_iterations: 2000
+seed: 42

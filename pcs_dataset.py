@@ -1,150 +1,260 @@
 """
-PCS Dataset utilities for PyTorch.
-This module provides a PyTorch Dataset class and related utilities for loading and processing PCS (PRIMARY-CYTOREDUCTIVE SURGERY) data from local files.
+PCS (primary cytoreductive surgery) dataset.
 
+Rewritten for the revision. Changes from the original implementation:
+
+* **Lazy loading.** The original ``_load_data`` read every patient volume into
+  RAM inside ``__init__``. At 224x224x256 float32 that is ~51 MB per volume and
+  ~24 GB for the training split alone (more when a mask is also requested),
+  which does not fit alongside the model. Volumes are now memory-mapped from the
+  preprocessed cache and read per item.
+
+* **Selectable image input.** ``seg`` / ``seg_as_im`` are replaced by a single
+  ``input_variant`` in {mask, ct, ctxmask}, covering the published input and the
+  two variants requested in review.
+
+* **Correct clinical normalisation.** The original computed
+  ``clinical_features.mean(dim=0)`` on a 4-element per-patient vector, i.e. it
+  averaged age, CA125, HE4 and FIGO stage *together* and divided each patient's
+  values by that patient's own spread. Statistics are now fit per feature across
+  the training split and applied unchanged to val/test.
+
+* **Explicit missing-data handling.** ``-1`` is a missing-value sentinel in the
+  source data (FIGO stage is missing for 102/326 training patients). Sentinels
+  are imputed with the training median and flagged with an indicator column
+  rather than being fed to the network as the number -1.
+
+* **No silent failure fallback.** The original ``__getitem__`` caught every
+  exception and returned item 0 instead, which would quietly duplicate one
+  patient across the epoch and corrupt metrics. Errors now propagate.
 """
 
-import torch
-from torch.utils.data import Dataset
-import numpy as np
-from pathlib import Path
-import torch.nn.functional as F
-from typing import Optional, List, Dict, Any
-import logging
 import json
+import logging
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch.utils.data import Dataset
+
+import paths
+
+logger = logging.getLogger(__name__)
+
+# Clinical variables used by the model, in a fixed order.
+CLINICAL_FEATURES = [
+    "Age at diagnosis",
+    "CA125 (U/mL)",
+    "HE4 (pmol/l)",
+    "Ovarian/Peritoneum/Fallopian Tube Cancer FIGO Staging",
+]
+
+# Value used in the source data to encode "not recorded".
+MISSING_SENTINEL = -1
 
 
 @dataclass
-class PatientData:
-    """Data class to store patient information."""
-    image: torch.Tensor  # Expected shape: (C, H, W, D) where C=1
-    label: torch.Tensor
-    clinical_features: Optional[torch.Tensor] = None
-    mask: Optional[torch.Tensor] = None  # Mask is optional
+class ClinicalNormalizer:
+    """
+    Per-feature median imputation and z-scoring, fit on the training split only.
+
+    Fitting on train alone matters here: val and test are small (64 and 75
+    patients), and normalising them with their own statistics would leak
+    split-level information into the features.
+    """
+
+    medians: np.ndarray
+    means: np.ndarray
+    stds: np.ndarray
+    add_missing_indicators: bool = True
+
+    @classmethod
+    def fit(cls, rows: np.ndarray, add_missing_indicators: bool = True) -> "ClinicalNormalizer":
+        observed = np.where(rows == MISSING_SENTINEL, np.nan, rows)
+        medians = np.nanmedian(observed, axis=0)
+        medians = np.where(np.isnan(medians), 0.0, medians)
+
+        imputed = np.where(np.isnan(observed), medians, observed)
+        means = imputed.mean(axis=0)
+        # Guard against a constant column producing a divide-by-zero.
+        stds = imputed.std(axis=0)
+        stds = np.where(stds < 1e-6, 1.0, stds)
+        return cls(
+            medians=medians.astype(np.float32),
+            means=means.astype(np.float32),
+            stds=stds.astype(np.float32),
+            add_missing_indicators=add_missing_indicators,
+        )
+
+    def transform(self, row: np.ndarray) -> np.ndarray:
+        missing = row == MISSING_SENTINEL
+        imputed = np.where(missing, self.medians, row)
+        scaled = (imputed - self.means) / self.stds
+        if self.add_missing_indicators:
+            return np.concatenate([scaled, missing.astype(np.float32)])
+        return scaled
+
+    @property
+    def output_dim(self) -> int:
+        base = len(self.medians)
+        return base * 2 if self.add_missing_indicators else base
+
+    def to_dict(self) -> dict:
+        return {
+            "medians": self.medians.tolist(),
+            "means": self.means.tolist(),
+            "stds": self.stds.tolist(),
+            "add_missing_indicators": self.add_missing_indicators,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict) -> "ClinicalNormalizer":
+        return cls(
+            medians=np.asarray(payload["medians"], dtype=np.float32),
+            means=np.asarray(payload["means"], dtype=np.float32),
+            stds=np.asarray(payload["stds"], dtype=np.float32),
+            add_missing_indicators=payload["add_missing_indicators"],
+        )
+
+
+def load_clinical_matrix(manifest_path: str | Path) -> np.ndarray:
+    """Read the raw clinical matrix for a split, for fitting the normalizer."""
+    with open(manifest_path) as handle:
+        patients = json.load(handle)["patients"]
+    return np.asarray(
+        [[float(p.get(f, MISSING_SENTINEL)) for f in CLINICAL_FEATURES] for p in patients],
+        dtype=np.float32,
+    )
+
+
+def fit_normalizer_on_train(add_missing_indicators: bool = True) -> ClinicalNormalizer:
+    """Convenience helper: fit the clinical normalizer on the training split."""
+    return ClinicalNormalizer.fit(
+        load_clinical_matrix(paths.MANIFEST_DIR / "train.json"),
+        add_missing_indicators=add_missing_indicators,
+    )
+
 
 class PCSDataset(Dataset):
     """
-    Dataset class for PCS (PRIMARY-CYTOREDUCTIVE SURGERY) data.
-    Loads patient data from a JSON file and local image/mask files.
+    Loads preprocessed volumes and clinical features for PCS patients.
+
+    Args:
+        manifest: Path to a split manifest written by ``prepare_data.py``.
+        input_variant: Which cached image to use -- "mask" (the published
+            input), "ct", or "ctxmask".
+        clinical_normalizer: Fit on the training split; required whenever
+            clinical features are enabled.
+        use_clinical: Whether to return clinical features.
+        transform: Optional augmentation applied to the image during training.
+        is_training: Enables ``transform``.
+        excluded_years: Years to drop from the split.
+        binarize_mask: Collapse OV-Seg labels {0,1,9} to {0,1}. The published
+            model used the raw label values, so this defaults to False.
     """
+
     def __init__(
-        self, 
-        data_file: str | Path, 
-        transform: Optional[Any] = None, 
-        is_training: bool = True,
-        excluded_years: List[int] = [2015],
-        seg: bool = False,
-        seg_as_im: bool = False,
-        clinical_fe: bool = False, 
+        self,
+        manifest: str | Path,
+        input_variant: str = "mask",
+        clinical_normalizer: Optional[ClinicalNormalizer] = None,
+        use_clinical: bool = True,
+        transform: Optional[Any] = None,
+        is_training: bool = False,
+        excluded_years: List[int] = (2015,),
+        binarize_mask: bool = False,
     ):
-        """
-        Initialize the PCS Dataset.
-        Args:
-            data_file: Path to the JSON data file.
-            transform: Optional transform to be applied to images.
-            is_training: Whether this dataset is for training.
-            excluded_years: List of years to exclude from the dataset.
-            seg: Whether to include segmentation masks.
-            seg_as_im: Use segmentation as image input.
-            clinical_fe: Include clinical features.
-        """
         super().__init__()
+        if input_variant not in paths.INPUT_VARIANTS:
+            raise ValueError(
+                f"input_variant must be one of {paths.INPUT_VARIANTS}, got {input_variant!r}"
+            )
+        if use_clinical and clinical_normalizer is None:
+            raise ValueError(
+                "clinical_normalizer is required when use_clinical=True. "
+                "Fit it on the training split with ClinicalNormalizer.fit()."
+            )
+
+        self.input_variant = input_variant
+        self.normalizer = clinical_normalizer
+        self.use_clinical = use_clinical
         self.transform = transform
         self.is_training = is_training
-        self.seg = seg
-        self.seg_as_im = seg_as_im
-        self.clinical_fe = clinical_fe
-        self.stats = {
-            'num_patients': 0,
-            'residual_tumor_counts': {0: 0, 1: 0, 2: 0}
-        }
-        self.data = self._load_data(data_file, excluded_years)
+        self.binarize_mask = binarize_mask
 
-    def _load_data(self, data_file: str | Path, excluded_years: List[int]) -> List[PatientData]:
-        """Load and process the dataset from a JSON file."""
-        data_list = []
-        with open(data_file, 'r') as f:
-            data = json.load(f)
-            for patient in data["patients"]:
-                if patient["year"] in excluded_years:
-                    continue
-                self.stats['num_patients'] += 1
-                if self.seg_as_im: 
-                    image = self._load_image(patient["segmentation_path"])
-                else:
-                    image = self._load_image(patient["image_path"])
-                if self.seg: 
-                    mask = self._load_mask(patient["segmentation_path"])
-                else:
-                    mask = None
-                original_label = patient["Residual tumor"]
-                self.stats['residual_tumor_counts'][original_label] += 1
-                label = torch.tensor(original_label, dtype=torch.long)
-                label = torch.where(label == 2, torch.tensor(1, dtype=torch.long), label)
+        with open(manifest) as handle:
+            payload = json.load(handle)
+        self.split = payload.get("split", Path(manifest).stem)
 
-                if self.clinical_fe:
-                    clinical_features = torch.tensor([
-                        patient.get("Age at diagnosis", 0.0),
-                        patient.get("CA125 (U/mL)", 0.0),
-                        patient.get("HE4 (pmol/l)", 0.0),
-                        patient.get("Ovarian/Peritoneum/Fallopian Tube Cancer FIGO Staging", 0.0)
-                    ], dtype=torch.float32)
-                    mean = clinical_features.mean(dim=0)
-                    std = clinical_features.std(dim=0) + 1e-6 
-                    clinical_features = (clinical_features - mean) / std
-                else: 
-                    clinical_features = None
-                patient_data = PatientData(image=image, label=label, clinical_features=clinical_features, mask=mask)
-                data_list.append(patient_data)
-        return data_list
+        self.records: List[dict] = []
+        missing_cache: List[str] = []
+        for patient in payload["patients"]:
+            if patient["year"] in tuple(excluded_years):
+                continue
+            volume = Path(patient["cache_dir"]) / f"{input_variant}.pth"
+            if not volume.is_file():
+                missing_cache.append(patient["patient_id"])
+                continue
+            self.records.append({**patient, "volume_path": str(volume)})
 
-    def _load_image(self, image_path: str) -> torch.Tensor:
-        """Load image from a given path (local file)."""
-        return torch.load(image_path)
+        if missing_cache:
+            raise FileNotFoundError(
+                f"{len(missing_cache)} patients have no cached '{input_variant}' volume "
+                f"(e.g. {missing_cache[:5]}). Run preprocess.py first."
+            )
 
-    def _load_mask(self, mask_path: str) -> torch.Tensor:
-        """Load segmentation mask from a given path (local file)."""
-        x = torch.load(mask_path)
-        x_min = x.min(dim=1, keepdim=True)[0].min(dim=2, keepdim=True)[0].min(dim=3, keepdim=True)[0]
-        x_max = x.max(dim=1, keepdim=True)[0].max(dim=2, keepdim=True)[0].max(dim=3, keepdim=True)[0]
-        x = (x - x_min) / (x_max - x_min + 1e-6)
-        return x
-    
+        # "Residual tumor" is recorded as 0/1/2; 2 is collapsed into the
+        # positive class, matching the original implementation.
+        self.labels = np.asarray(
+            [min(int(r["label"]), 1) for r in self.records], dtype=np.int64
+        )
+        self.clinical = np.asarray(
+            [[float(r.get(f, MISSING_SENTINEL)) for f in CLINICAL_FEATURES] for r in self.records],
+            dtype=np.float32,
+        )
+
     def __len__(self) -> int:
-        """Return the number of items in the dataset."""
-        return len(self.data)
+        return len(self.records)
+
+    @property
+    def clinical_dim(self) -> int:
+        return self.normalizer.output_dim if self.use_clinical else 0
+
+    def class_counts(self) -> Dict[int, int]:
+        values, counts = np.unique(self.labels, return_counts=True)
+        return {int(v): int(c) for v, c in zip(values, counts)}
+
+    def pos_weight(self) -> float:
+        """Negative-to-positive ratio, for the weighted BCE loss."""
+        counts = self.class_counts()
+        return counts.get(0, 0) / max(counts.get(1, 0), 1)
+
+    def patient_ids(self) -> List[str]:
+        return [r["patient_id"] for r in self.records]
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
-        """
-        Get a single item from the dataset.
-        Returns a dictionary with image, label, and optionally mask and clinical features.
-        """
-        try:
-            patient_data = self.data[idx]
-            image = patient_data.image.float()
-            if self.is_training and self.transform is not None:
-                transformed = self.transform(image=image.numpy())
-                image = torch.from_numpy(transformed['image'])
-            label_one_hot = F.one_hot(patient_data.label, num_classes=2).float()
-            sample = {
-                'image': image,
-                'label': label_one_hot,
-            }
-            if self.seg and patient_data.mask is not None:
-                sample['mask'] = patient_data.mask.float()
-            if self.clinical_fe: 
-                sample['clinical_features'] = patient_data.clinical_features
-            return sample
-        except Exception as e:
-            logging.error(f"Error processing item {idx}: {str(e)}")
-            # Fallback to the first item if an error occurs
-            return self.__getitem__(0)
+        record = self.records[idx]
 
-    def get_stats(self) -> Dict:
-        """Return dataset statistics."""
-        return self.stats
+        # mmap keeps peak memory at one volume per worker rather than the
+        # whole split.
+        image = torch.load(record["volume_path"], map_location="cpu", mmap=True).float()
 
-# No main guard or script logic; this is a pure module for import and reuse.
+        if self.input_variant == "mask" and self.binarize_mask:
+            image = (image > 0).float()
 
+        if self.is_training and self.transform is not None:
+            image = torch.from_numpy(self.transform(image=image.numpy())["image"])
 
+        sample = {
+            "image": image,
+            "label": F.one_hot(torch.tensor(self.labels[idx]), num_classes=2).float(),
+            "patient_id": record["patient_id"],
+        }
+        if self.use_clinical:
+            sample["clinical_features"] = torch.from_numpy(
+                self.normalizer.transform(self.clinical[idx]).astype(np.float32)
+            )
+        return sample

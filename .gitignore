@@ -1,9 +1,18 @@
 new_code/wandb
-/wandb 
+/wandb
 wandb/latest-run
 **/*.pt
 **/*.csv
 **/*.xlsx
+
+# Rebuilt split manifests contain patient-level clinical values and record IDs.
+# The repository ships only the anonymized ds.json; regenerate these locally
+# with `python3 prepare_data.py`.
+data/
+
+# Experiment outputs (checkpoints, predictions, metrics).
+results/
+slurm/logs/
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
