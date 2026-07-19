@@ -25,6 +25,20 @@ CNN_VARIANT="${CNN_VARIANT:-ctxmask}"
 SEEDS="${SEEDS:-42}"
 DRY_RUN="${DRY_RUN:-0}"
 
+# Patients expected in a complete feature cache, taken from the manifests.
+EXPECTED_PATIENTS="${EXPECTED_PATIENTS:-$(python3 - <<'PY'
+import json, pathlib, sys
+sys.path.insert(0, ".")
+import paths
+ids = set()
+for split in ("train", "val", "test"):
+    manifest = paths.MANIFEST_DIR / f"{split}.json"
+    if manifest.is_file():
+        ids |= {p["patient_id"] for p in json.loads(manifest.read_text())["patients"]}
+print(len(ids) or 999999)
+PY
+)}"
+
 submit() {
     if [[ "${DRY_RUN}" == "1" ]]; then
         echo "  [dry-run] sbatch $*"
@@ -38,9 +52,13 @@ echo "== Transformer arms =="
 for seed in ${SEEDS}; do
     for variant in ${VARIANTS}; do
         for backbone in ${BACKBONES}; do
-            # Skip arms whose feature cache is not built yet.
-            if [[ ! -d "${OVIT_FEATURE_ROOT:-/research/m345537/UnderXAI-OVIT-CACHE/features}/${variant}/${backbone}" ]]; then
-                echo "  SKIP ${variant}/${backbone}: no feature cache"
+            # Skip arms whose feature cache is missing or still being built.
+            # Checking completeness, not just directory existence, avoids
+            # submitting against a half-extracted cache.
+            cache_dir="${OVIT_FEATURE_ROOT:-/research/m345537/UnderXAI-OVIT-CACHE/features}/${variant}/${backbone}"
+            have=$(ls "${cache_dir}" 2>/dev/null | wc -l)
+            if [[ "${have}" -lt "${EXPECTED_PATIENTS}" ]]; then
+                echo "  SKIP ${variant}/${backbone}: feature cache incomplete (${have}/${EXPECTED_PATIENTS})"
                 continue
             fi
             submit --job-name="ovit-${variant}-${backbone}-s${seed}" \
