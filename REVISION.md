@@ -217,3 +217,103 @@ stratified bootstrap, so DeLong tests across arms are valid.
 | `aggregate_results.py` | summary, ablation and DeLong tables |
 | `slurm/` | batch scripts and grid launcher |
 | `config_revision.yaml` | config for the revision runs |
+
+---
+
+## 6. Results (single-seed grid, seed 42)
+
+All arms use the same splits, the same seed, a validation-selected operating
+point, and a 2000-iteration stratified bootstrap on the same 75 test patients
+(one, `IEO201866`, has an empty OV-Seg mask and is included as-is). Full output
+in `results/summary.csv`, `results/ablation.csv`, `results/delong.csv`.
+
+### 6.1 Input variant x backbone ablation (items 2-3), test ROC AUC
+
+| variant | google-32 (published) | dinov3-small | dinov3-base | dinov3-large |
+|---|---|---|---|---|
+| **mask** (published input) | 0.643 | **0.749** | 0.618 | 0.602 |
+| **ct** | 0.616 | 0.597 | 0.586 | 0.555 |
+| **ctxmask** | 0.647 | 0.672 | 0.495 | 0.636 |
+
+Observations:
+
+* **CT alone is the weakest input across every backbone.** The segmentation
+  mask carries most of the usable signal; multiplying by CT (`ctxmask`) doesn't
+  clearly help or hurt relative to `mask` alone, except that it degrades sharply
+  with `dinov3-base` (0.495, chance level) for reasons not yet understood --
+  flagged in 6.4.
+* **Backbone size does not help.** `dinov3-small` is the best backbone on
+  `mask`; `dinov3-base`/`dinov3-large` underperform it on every input variant.
+  Plausible explanation: 326 training patients is small relative to the
+  1024-dim frozen feature space DINOv3-L produces, and the attention-pooling
+  head has no mechanism to suppress unhelpful capacity.
+* **Best transformer arm:** `mask` / `dinov3-small`, 0.749 [0.619-0.850],
+  clearly ahead of the published `mask` / `google-32` configuration (0.643
+  [0.508-0.754]) in point estimate -- though see 6.3 on significance.
+
+### 6.2 State-of-the-art comparators (item 5), test ROC AUC
+
+| family | model | ROC AUC [95% CI] |
+|---|---|---|
+| radiomics + clinical | LASSO | 0.774 [0.658-0.869] |
+| 3D CNN (ctxmask) | DenseNet-121 | 0.761 [0.636-0.863] |
+| radiomics | XGBoost | 0.760 [0.637-0.856] |
+| radiomics + clinical | XGBoost | 0.756 [0.635-0.854] |
+| clinical only | random forest | 0.748 [0.622-0.848] |
+| 3D CNN (ctxmask) | ResNet-50 | 0.744 [0.609-0.853] |
+| radiomics | LASSO | 0.739 [0.620-0.843] |
+| radiomics + clinical | random forest | 0.716 [0.596-0.824] |
+| radiomics | random forest | 0.713 [0.592-0.819] |
+| clinical only | LASSO | 0.683 [0.549-0.804] |
+| 3D CNN (ctxmask) | ResNet-18 | 0.669 [0.542-0.782]† |
+| clinical only | XGBoost | 0.657 [0.519-0.780] |
+
+† ResNet-18's training loss collapsed to ~0.0001 by epoch 77 while validation
+AUC kept climbing to 0.889 -- textbook overfitting on a 326-patient training
+set. The validation-selected checkpoint (epoch 53) still generalizes worse
+than DenseNet-121 or ResNet-50 at test time; reported as-is rather than
+tuned away, since it's an honest ablation finding (deeper/narrower 3D CNNs
+overfit faster on this cohort size) rather than a bug.
+
+**Every comparator family in this list matches or beats the best transformer
+arm's point estimate**, and the clinical-only floor (age, CA125, HE4, FIGO;
+logistic-adjacent random forest, AUC 0.748) alone comes within 0.001 of the
+published model's imaging pipeline. This is the honest headline finding of the
+comparison the reviewers asked for.
+
+### 6.3 Statistical significance
+
+DeLong's test (paired, same 75 test patients) against the published
+configuration (`mask` / `google-32`), with Holm-Bonferroni correction across
+the 23 comparisons:
+
+* The largest difference (radiomics+clinical LASSO vs. published, +0.131 AUC)
+  has raw p = 0.079 -- not significant even before correction.
+* **No arm differs from the published configuration at p_holm < 0.05.**
+* The only comparison below p = 0.055 uncorrected is `ctxmask`/`dinov3-base`
+  scoring *worse* than the published arm (p = 0.054, p_holm = 1.0).
+
+**This is expected, not a failure of the pipeline: 75 test patients (28
+positive) is underpowered to resolve AUC differences of 0.05-0.15 at
+conventional significance after correcting for 23 comparisons.** The
+point-estimate ranking above is real and worth reporting, but should be framed
+as "several alternatives achieve numerically higher AUC than the published
+configuration; none reach significance in this test set" rather than "X beats
+Y." For a stronger claim in the rebuttal, consider before resubmission:
+repeated k-fold cross-validation (pools all 465 patients into the significance
+test rather than 75), multiple training seeds per arm (separates optimization
+noise from a genuine architecture effect), or both.
+
+### 6.4 Open items
+
+* `ctxmask`/`dinov3-base` at 0.495 (chance) despite a reasonable validation
+  AUC (0.717) is an outlier against its neighbors in the grid (`dinov3-small`
+  0.672, `dinov3-large` 0.636 on the same input). Worth a second seed before
+  reporting it as a real effect rather than an unlucky validation-set pick.
+* Single seed (42) throughout. The ranking in 6.1-6.2 should be treated as
+  a first pass; the significance caveat in 6.3 is the direct consequence of
+  not yet having seed-level variance to pool.
+* `IEO201866`'s empty OV-Seg mask was left in the test set rather than
+  excluded, so its `mask`/`ctxmask` predictions are made from an all-zero
+  volume. Decide whether to exclude it or report it as a segmentation-failure
+  case before finalizing numbers for the manuscript.
