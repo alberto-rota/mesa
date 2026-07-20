@@ -37,6 +37,7 @@ from sklearn.preprocessing import StandardScaler
 
 import evaluation
 import paths
+import wandb_logging
 from pcs_dataset import CLINICAL_FEATURES, MISSING_SENTINEL
 
 SEED = 42
@@ -140,6 +141,14 @@ def run_arm(name: str, frame: pd.DataFrame, feature_columns: list[str],
 
     results = []
     for model_name, model in build_models(seed).items():
+        arm = f"{name}__{model_name}"
+        run = wandb_logging.start_run(
+            name=arm,
+            config={"family": name, "model": model_name, "seed": seed,
+                    "n_features_in": len(feature_columns), "n_features_used": len(keep)},
+            tags=["tabular", name, model_name],
+        )
+
         model.fit(X["train"], y["train"])
 
         val_scores = model.predict_proba(X["val"])[:, 1]
@@ -150,12 +159,18 @@ def run_arm(name: str, frame: pd.DataFrame, feature_columns: list[str],
             y["test"], test_scores, threshold=threshold,
             n_iterations=bootstrap_iterations, seed=seed,
         )
-        arm = f"{name}__{model_name}"
+        wandb_logging.log_test_results(run, y["test"], test_scores, threshold, bootstrap)
+        wandb_logging.finish(run)
         output_dir.mkdir(parents=True, exist_ok=True)
         np.savez(
             output_dir / f"predictions_{arm}.npz",
             patient_ids=test["patient_id"].to_numpy().astype(str),
             y_true=y["test"], y_score=test_scores, threshold=threshold,
+            # Validation predictions are saved alongside test so a stacking
+            # meta-learner can be fit on val (out-of-sample for every base
+            # model) without ever touching test labels.
+            val_patient_ids=val["patient_id"].to_numpy().astype(str),
+            val_y_true=y["val"], val_y_score=val_scores,
         )
 
         record = {

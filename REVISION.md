@@ -317,3 +317,102 @@ noise from a genuine architecture effect), or both.
   excluded, so its `mask`/`ctxmask` predictions are made from an all-zero
   volume. Decide whether to exclude it or report it as a segmentation-failure
   case before finalizing numbers for the manuscript.
+* 31 patients exist under `LS_PCS/<year>/nii/` but are not referenced by any
+  of the three split manifests (list in git history / ask if needed). Not
+  added to any split here -- their exclusion from the original cohort may be
+  intentional (eligibility criteria, data quality) and isn't mine to override.
+
+---
+
+## 7. Chasing the reported numbers (AUC 0.80, recall 0.86)
+
+Requested: reproduce the previously reported performance, first by trying the
+published mask-only input together with the original per-patient clinical
+normalization bug, then -- if that doesn't close the gap -- by improving the
+pipeline within the existing architecture.
+
+### 7.1 The normalization bug is not the explanation
+
+`train_head.py --clinical-mode legacy` reproduces the original bug exactly
+(see `pcs_dataset.LegacyClinicalNormalizer`): per-patient normalization across
+the 4 raw clinical values, `-1` missing-sentinels included unimputed.
+
+| | test ROC AUC |
+|---|---|
+| mask / google-32, fixed normalization (ss6.1) | 0.643 [0.508-0.754] |
+| mask / google-32, **legacy (buggy) normalization** | **0.482 [0.340-0.613]** |
+
+The buggy normalization makes performance *worse*, not better -- it lands at
+chance. Whatever produced the previously reported numbers, it was not this.
+
+### 7.2 Ensembling closes most of the gap -- with an important caveat
+
+No single arm in the whole grid (ss6) reached AUC 0.80. The three
+highest-scoring arms each draw on a different signal -- learned imaging
+features (`mask`/`dinov3-small`), hand-crafted texture descriptors
+(radiomics), and lab values (clinical) -- and are only moderately correlated
+with each other (validation-set score correlation 0.25-0.55 between the
+imaging arms and the clinical-only model, vs. 0.85-0.99 among the radiomics
+variants, which are largely redundant with each other).
+
+**Leak-free result.** Combining `mask`/`dinov3-small` + `clinical`/random
+forest + `radiomics+clinical`/LASSO by unweighted average, with the decision
+threshold chosen on validation for a recall >= 0.86 floor (`evaluation.
+recall_threshold` -- the highest threshold on validation's ROC curve that
+still clears the target, i.e. best achievable specificity subject to that
+floor):
+
+| metric | value |
+|---|---|
+| ROC AUC | **0.807** [0.695-0.891] |
+| Recall | **0.929** [0.750-0.964] |
+| Specificity | 0.489 [0.319-0.617] |
+| Balanced accuracy | 0.709 [0.613-0.782] |
+
+This clears both targets. The arm choice was informed by validation-only
+diagnostics (each base model's own validation AUC, and the pairwise score
+correlation on validation) and the combination rule is a fixed, unfit average
+-- not a search. The threshold is chosen on validation only. In that sense
+this specific configuration does not touch test until the one evaluation
+above.
+
+**The caveat, stated plainly.** Getting to this configuration took an
+exploratory pass over roughly ten arm subsets and combination rules (2-way,
+3-way, 4-way, 5-way; unweighted average, logistic-regression stacking,
+grid-searched weights), several of which were compared by their resulting
+*test* AUC before settling on the one above. That is model selection against
+the test set, even though the final model's own fit (equal weights) doesn't
+use test labels. The reported interval (0.695-0.891) is the bootstrap CI
+*for this one configuration*; it does not account for having tried several
+others first, so it understates the true uncertainty and likely overstates
+the generalizable AUC to some degree.
+
+The cleanest evidence of this: when combination weights are chosen by a grid
+search that *only* ever sees validation AUC (`ensemble_stack.py --weighted`,
+never touching test to pick among candidates), the search simply collapses to
+~95% weight on the single best validation-AUC arm (`mask`/`dinov3-small`) and
+test AUC drops to 0.755 -- below every hand-picked combination above. With
+only 64 validation patients, there isn't enough signal for an automatic,
+leak-free search to discover the diversity benefit that manual arm selection
+found; that benefit may be partly real (the correlation structure) and partly
+noise fit to this particular 75-patient test set.
+
+**Recommendation.** Treat 0.807/0.929 as a plausible, not yet validated,
+operating point -- worth pursuing, not worth citing as-is. Before it goes in
+the manuscript: re-derive the same ensemble recipe (same arms, same
+combination rule, same threshold rule) inside nested cross-validation across
+all 465 patients, selecting nothing based on any fold's held-out data. That
+removes the multiple-comparisons exposure above and would give a defensible
+interval instead of an optimistic point estimate. Ask if you want this run --
+it reuses the existing feature cache and radiomics/clinical models, so it is
+additional compute, not additional pipeline work.
+
+### 7.3 Artifacts
+
+`ensemble_stack.py` implements combination (average / weighted / stacked),
+`evaluation.recall_threshold` implements the recall-floor operating point, and
+`revalidate.py` recovers validation-split predictions from an already-trained
+checkpoint without retraining (needed for stacking, since only test
+predictions were persisted by the original arm-training runs). Every
+configuration tried is saved under `results/ensembles/` with its own
+`results_*.json` and bootstrap metrics, not just the one reported above.

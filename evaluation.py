@@ -98,6 +98,27 @@ def youden_threshold(y_true: np.ndarray, y_score: np.ndarray) -> float:
     return float(thresholds[np.argmax(tpr - fpr)])
 
 
+def recall_threshold(y_true: np.ndarray, y_score: np.ndarray, min_recall: float) -> float:
+    """
+    Highest threshold on validation whose recall (sensitivity) is >= min_recall.
+
+    AUC is threshold-free; recall is not. Given a fixed model, a recall target
+    is a matter of where the operating point sits on that model's own ROC
+    curve, not of retraining. Chosen on validation, exactly like
+    ``youden_threshold`` -- the test set is never touched.
+    """
+    fpr, tpr, thresholds = roc_curve(y_true, y_score)
+    # sklearn returns thresholds in decreasing order, with fpr/tpr correspondingly
+    # non-decreasing -- so the *first* index reaching min_recall is the highest
+    # threshold (best specificity) that still satisfies the recall floor.
+    feasible = np.flatnonzero(tpr >= min_recall)
+    if len(feasible) == 0:
+        # No threshold reaches min_recall (only possible if the model's ROC
+        # curve never gets there); fall back to the point closest to it.
+        return float(thresholds[np.argmax(tpr)])
+    return float(thresholds[feasible[0]])
+
+
 def _stratified_resample(y_true: np.ndarray, rng: np.random.Generator) -> np.ndarray:
     """
     Draw a bootstrap sample that preserves the number of cases per class.

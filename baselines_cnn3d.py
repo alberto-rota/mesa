@@ -32,6 +32,7 @@ from torch.utils.data import DataLoader
 
 import evaluation
 import paths
+import wandb_logging
 from pcs_dataset import PCSDataset, fit_normalizer_on_train
 from seeding import seed_worker, seeded_generator, set_seed
 
@@ -119,9 +120,17 @@ def infer(model, loader, device, use_clinical):
 def train_cnn(architecture: str, variant: str, seed: int, device: torch.device,
               output_dir: Path, epochs: int, batch_size: int, learning_rate: float,
               use_clinical: bool, patience: int, bootstrap_iterations: int,
-              num_workers: int) -> dict:
+              num_workers: int, use_wandb: bool = True) -> dict:
     """Train one CNN arm end-to-end and evaluate it on the test split."""
     set_seed(seed)
+    arm = f"cnn3d-{architecture}__{variant}__seed{seed}"
+    run = wandb_logging.start_run(
+        name=arm,
+        config={"architecture": architecture, "variant": variant, "seed": seed,
+                "epochs": epochs, "batch_size": batch_size, "learning_rate": learning_rate,
+                "use_clinical": use_clinical, "patience": patience},
+        tags=["cnn3d", architecture, variant], enabled=use_wandb,
+    )
     normalizer = fit_normalizer_on_train() if use_clinical else None
 
     datasets = {
@@ -182,8 +191,10 @@ def train_cnn(architecture: str, variant: str, seed: int, device: torch.device,
         scheduler.step()
         val_labels, val_probs, _ = infer(model, loaders["val"], device, use_clinical)
         val_auc = float(evaluation.compute_metrics(val_labels, val_probs)["roc_auc"])
-        history.append({"epoch": epoch, "train_loss": epoch_loss / len(loaders["train"]),
-                        "val_auc": val_auc})
+        train_loss = epoch_loss / len(loaders["train"])
+        history.append({"epoch": epoch, "train_loss": train_loss, "val_auc": val_auc})
+        wandb_logging.log_epoch(run, epoch, train_loss, val_auc,
+                                lr=optimizer.param_groups[0]["lr"])
 
         if val_auc > best["val_auc"]:
             best = {"val_auc": val_auc, "epoch": epoch,
@@ -206,8 +217,12 @@ def train_cnn(architecture: str, variant: str, seed: int, device: torch.device,
         test_labels, test_probs, threshold=threshold,
         n_iterations=bootstrap_iterations, seed=seed,
     )
+    wandb_logging.log_test_results(
+        run, test_labels, test_probs, threshold, bootstrap,
+        best_epoch=best["epoch"], best_val_auc=best["val_auc"],
+    )
+    wandb_logging.finish(run)
 
-    arm = f"cnn3d-{architecture}__{variant}__seed{seed}"
     output_dir.mkdir(parents=True, exist_ok=True)
     np.savez(output_dir / f"predictions_{arm}.npz",
              patient_ids=np.array(test_ids), y_true=test_labels,
@@ -243,6 +258,8 @@ def main() -> None:
     parser.add_argument("--no-clinical", action="store_true")
     parser.add_argument("--output-dir", default=None)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--wandb", dest="wandb", action="store_true", default=True)
+    parser.add_argument("--no-wandb", dest="wandb", action="store_false")
     args = parser.parse_args()
 
     output_dir = Path(args.output_dir) if args.output_dir else paths.RESULTS_ROOT / "baselines"
@@ -254,6 +271,7 @@ def main() -> None:
         batch_size=args.batch_size, learning_rate=args.learning_rate,
         use_clinical=not args.no_clinical, patience=args.patience,
         bootstrap_iterations=args.bootstrap, num_workers=args.num_workers,
+        use_wandb=args.wandb,
     )
 
     print(f"\n  best val AUC {result['best_val_auc']:.4f} @ epoch {result['best_epoch']}"
