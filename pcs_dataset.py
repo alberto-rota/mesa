@@ -157,33 +157,51 @@ class LegacyClinicalNormalizer:
         return {"kind": "legacy_per_patient"}
 
 
-def load_clinical_matrix(manifest_path: str | Path) -> np.ndarray:
-    """Read the raw clinical matrix for a split, for fitting the normalizer."""
-    with open(manifest_path) as handle:
-        patients = json.load(handle)["patients"]
+def load_clinical_matrix_from_patients(patients: List[dict]) -> np.ndarray:
+    """Raw clinical matrix for an explicit list of patient records."""
     return np.asarray(
         [[float(p.get(f, MISSING_SENTINEL)) for f in CLINICAL_FEATURES] for p in patients],
         dtype=np.float32,
     )
 
 
-def fit_normalizer_on_train(
-    add_missing_indicators: bool = True, mode: str = "fixed"
+def load_clinical_matrix(manifest_path: str | Path) -> np.ndarray:
+    """Read the raw clinical matrix for a split, for fitting the normalizer."""
+    with open(manifest_path) as handle:
+        patients = json.load(handle)["patients"]
+    return load_clinical_matrix_from_patients(patients)
+
+
+def fit_normalizer(
+    patients: List[dict], add_missing_indicators: bool = True, mode: str = "fixed"
 ) -> "ClinicalNormalizer | LegacyClinicalNormalizer":
     """
-    Convenience helper: build the clinical normalizer from the training split.
+    Build the clinical normalizer from an explicit list of patient records.
+
+    Used directly by ``fit_normalizer_on_train`` (the fixed train split) and by
+    nested cross-validation, where the "training" cohort is a fold-specific
+    subset rather than a file on disk.
 
     Args:
         mode: "fixed" (cohort-level, train-only stats, imputed -- the default,
             correct behavior) or "legacy" (the original per-patient bug; see
             LegacyClinicalNormalizer).
     """
-    train_matrix = load_clinical_matrix(paths.MANIFEST_DIR / "train.json")
+    train_matrix = load_clinical_matrix_from_patients(patients)
     if mode == "legacy":
         return LegacyClinicalNormalizer.fit(train_matrix)
     if mode == "fixed":
         return ClinicalNormalizer.fit(train_matrix, add_missing_indicators=add_missing_indicators)
     raise ValueError(f"Unknown clinical normalization mode {mode!r}")
+
+
+def fit_normalizer_on_train(
+    add_missing_indicators: bool = True, mode: str = "fixed"
+) -> "ClinicalNormalizer | LegacyClinicalNormalizer":
+    """Convenience helper: build the clinical normalizer from the fixed training split."""
+    with open(paths.MANIFEST_DIR / "train.json") as handle:
+        patients = json.load(handle)["patients"]
+    return fit_normalizer(patients, add_missing_indicators=add_missing_indicators, mode=mode)
 
 
 class PCSDataset(Dataset):

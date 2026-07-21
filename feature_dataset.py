@@ -28,35 +28,44 @@ class FeatureDataset(Dataset):
     Loads cached slice features, labels and clinical variables for one split.
 
     Args:
-        split: "train", "val" or "test".
+        split: "train", "val" or "test". Ignored when ``patients`` is given.
         variant: Image input the features were extracted from.
         backbone: Backbone the features were extracted with.
         clinical_normalizer: Fit on the training split.
         use_clinical: Whether to return clinical features.
         excluded_years: Years to drop.
+        patients: Explicit list of patient records (manifest-shaped dicts) to
+            use instead of reading ``split``'s manifest file. Lets a caller
+            build a dataset over an arbitrary patient subset -- e.g. a nested
+            cross-validation fold -- while reusing the same feature-cache and
+            normalization logic as the fixed train/val/test grid.
     """
 
     def __init__(
         self,
-        split: str,
-        variant: str,
-        backbone: str,
+        split: Optional[str] = None,
+        variant: str = "",
+        backbone: str = "",
         clinical_normalizer: Optional[ClinicalNormalizer] = None,
         use_clinical: bool = True,
         excluded_years: tuple = (2015,),
+        patients: Optional[List[dict]] = None,
     ):
         super().__init__()
         if use_clinical and clinical_normalizer is None:
             raise ValueError("clinical_normalizer is required when use_clinical=True")
+        if patients is None and split is None:
+            raise ValueError("either split or patients must be given")
 
-        self.split = split
+        self.split = split if split is not None else "custom"
         self.variant = variant
         self.backbone = backbone
         self.use_clinical = use_clinical
         self.normalizer = clinical_normalizer
 
-        with open(paths.MANIFEST_DIR / f"{split}.json") as handle:
-            patients = json.load(handle)["patients"]
+        if patients is None:
+            with open(paths.MANIFEST_DIR / f"{split}.json") as handle:
+                patients = json.load(handle)["patients"]
 
         self.records: List[dict] = []
         features, missing = [], []

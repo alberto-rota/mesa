@@ -416,3 +416,101 @@ checkpoint without retraining (needed for stacking, since only test
 predictions were persisted by the original arm-training runs). Every
 configuration tried is saved under `results/ensembles/` with its own
 `results_*.json` and bootstrap metrics, not just the one reported above.
+
+### 7.4 Nested cross-validation across all 465 patients
+
+Follows the recommendation above. The recipe from ss7.2 is held completely
+fixed -- same three arms (`mask`/`dinov3-small` transformer,
+`clinical`/random forest, `radiomics+clinical`/LASSO), same equal-weighted
+average, same recall-0.86 threshold rule -- and re-fit inside 5-fold
+stratified cross-validation over the full cohort instead of the original
+single 326/64/75 split:
+
+```
+for each of 5 outer folds (stratified, seed 42):
+    outer_train = 4/5 of the 465 patients          outer_test = held-out 1/5 (93 patients)
+    inner_train, inner_val = split of outer_train in the same ~84/16 ratio
+        as the original 326/64 train/val split      (310 / 62 patients)
+    fit all three arms on inner_train
+    pick the decision threshold on inner_val (recall >= 0.86)
+    score outer_test -- never touched for fitting, thresholding, or any choice
+```
+
+Every patient is scored exactly once, by a model and threshold that never saw
+them during fitting or thresholding, so pooling the five folds gives one
+held-out prediction per patient across all 465 -- turning the 75-patient
+evaluation problem flagged in ss6.3 into a 465-patient one, and removing the
+test-set model-selection exposure described in ss7.2 (the arms, the
+combination rule and the threshold rule are fixed in advance here, not chosen
+by comparing candidates against held-out data).
+
+This is *not* a repeat of the ~10-configuration search from ss7.2 -- that
+search picked the recipe once; this section only asks whether the chosen
+recipe generalizes. There is also no inner hyperparameter grid: every model's
+hyperparameters are the same fixed values used throughout the revision
+(`config_revision.yaml` for the transformer, `baselines_tabular.build_models`
+for the tabular arms), so the inner split's only job is early stopping and
+threshold selection, matching what a single train/val split already did in
+the original recipe.
+
+**Result** (`nested_cv_ensemble.py --outer-folds 5`, seed 42, pooled over all
+465 patients):
+
+| metric | ss7.2 (single split, 75 test patients) | nested CV (5-fold, all 465 patients) |
+|---|---|---|
+| ROC AUC | 0.807 [0.695-0.891] | **0.775 [0.730-0.819]** |
+| Recall | 0.929 [0.750-0.964] | 0.877 [0.809-0.914] |
+| Specificity | 0.489 [0.319-0.617] | 0.475 [0.419-0.531] |
+| Balanced accuracy | 0.709 [0.613-0.782] | 0.676 [0.637-0.712] |
+
+Per-fold test AUC (unpooled, one point per outer fold): 0.845, 0.795, 0.758,
+0.768, 0.718 -- mean 0.777, std 0.042, consistent with the pooled estimate.
+
+**Interpretation.** The AUC drops from the ss7.2 point estimate of 0.807 to
+0.775, and the interval is both lower and about 40% narrower (465 pooled
+patients vs. 75) -- exactly the correction the ss7.2 caveat predicted: some of
+the 0.807 was the test set having been used, indirectly, to pick this
+specific three-arm combination out of roughly ten tried. 0.775 is the
+honest, leak-free number for this fixed recipe. It still clears the
+clinical-only floor (0.748, ss6.2) and sits above the published configuration
+(0.643, ss6.1), though -- as in ss6.3 -- a formal significance test against
+those would need a paired comparison on the same patients, not eyeballing
+overlapping intervals.
+
+The recall target is not reliably met: the pooled point estimate (0.877)
+clears 0.86, but the interval's lower bound (0.809) does not, and one fold
+(fold 2, threshold 0.385) came in at 0.781 recall on its own held-out
+patients. The recall-0.86 threshold rule is fit on a 62-patient inner
+validation set each fold -- noisy enough that the resulting operating point
+does not transfer perfectly to that fold's own test data every time. Treat
+"recall >= 0.86" as the target the threshold rule aims for, not a guarantee
+the deployed model meets on every patient.
+
+**Design choices worth flagging for the manuscript:**
+
+* **5 outer folds**, not the K that would exactly reproduce the original
+  75-patient test fraction (~6.2-fold) -- a round number, standard in the
+  literature, and large enough that each outer-test fold (93 patients, ~32
+  positive) supports a stable AUC estimate.
+* **A single inner train/val split**, not a further inner k-fold. Nested CV
+  in the classic sense uses inner CV to *search* hyperparameters; there is no
+  search here (every hyperparameter is fixed from the existing grid), so the
+  inner split's only role -- early stopping and threshold selection -- is the
+  same one a single validation split already served in the original recipe,
+  just repeated per outer fold instead of fit once.
+* **Same seed (42) in every fold.** The point of this run is whether the
+  fixed recipe generalizes across patients, not across initializations; seed
+  variance is a separate question (already flagged as unaddressed in ss6.4).
+* **Pooled bootstrap uses each fold's own threshold**, not one threshold
+  applied globally -- appropriate here since every patient's prediction
+  reflects the decision rule their fold actually produced, but it means the
+  reported recall/specificity/balanced-accuracy are an average over five
+  slightly different operating points rather than one fixed cutoff. AUC and
+  PR-AUC are threshold-free and unaffected.
+
+**Artifacts:** `nested_cv_ensemble.py` (script), `results/nested_cv/per_fold.json`
+(per-fold diagnostics: base-arm validation AUCs, val-score correlation,
+threshold, fold-level test metrics), `results/nested_cv/pooled_results.json`
+(the table above plus the full bootstrap output), and
+`results/nested_cv/pooled_predictions.npz` (one row per patient: id, label,
+combined score, fold-threshold prediction, fold index).

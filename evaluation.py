@@ -43,7 +43,8 @@ DEFAULT_SEED = 42
 
 
 def compute_metrics(
-    y_true: np.ndarray, y_score: np.ndarray, threshold: float = 0.5
+    y_true: np.ndarray, y_score: np.ndarray, threshold: float = 0.5,
+    y_pred: Optional[np.ndarray] = None,
 ) -> Dict[str, float]:
     """
     Compute the full metric suite for one set of predictions.
@@ -51,11 +52,18 @@ def compute_metrics(
     Args:
         y_true: Binary labels, shape [N].
         y_score: Predicted probabilities, shape [N].
-        threshold: Operating point for the binary metrics.
+        threshold: Operating point for the binary metrics. Ignored if ``y_pred``
+            is given.
+        y_pred: Precomputed binary predictions, shape [N]. Needed when
+            pooling predictions from several models/folds that each picked
+            their own threshold -- there is then no single scalar threshold
+            that reproduces every point's prediction, so the caller supplies
+            them directly instead of ``compute_metrics`` deriving them from
+            one threshold applied uniformly.
     """
     y_true = np.asarray(y_true).ravel().astype(int)
     y_score = np.asarray(y_score).ravel().astype(float)
-    y_pred = (y_score >= threshold).astype(int)
+    y_pred = (y_score >= threshold).astype(int) if y_pred is None else np.asarray(y_pred).ravel().astype(int)
 
     tp = int(((y_pred == 1) & (y_true == 1)).sum())
     tn = int(((y_pred == 0) & (y_true == 0)).sum())
@@ -141,6 +149,7 @@ def bootstrap_metrics(
     seed: int = DEFAULT_SEED,
     alpha: float = 0.05,
     stratified: bool = True,
+    y_pred: Optional[np.ndarray] = None,
 ) -> Dict[str, Dict[str, float]]:
     """
     Bootstrap every metric and return point estimates with confidence intervals.
@@ -148,12 +157,21 @@ def bootstrap_metrics(
     Returns a dict keyed by metric name, each holding the point estimate
     (computed once on the full sample, not the bootstrap mean), the percentile
     interval, the BCa interval, and the standard error.
+
+    Args:
+        y_pred: Precomputed binary predictions, shape [N]. Pass this instead
+            of relying on ``threshold`` when the samples were pooled from
+            several models/folds that each chose their own operating point
+            (e.g. pooled nested cross-validation predictions) -- every
+            resample then reuses each point's own prediction rather than
+            re-thresholding a mix of incompatible score scales.
     """
     y_true = np.asarray(y_true).ravel().astype(int)
     y_score = np.asarray(y_score).ravel().astype(float)
+    y_pred = None if y_pred is None else np.asarray(y_pred).ravel().astype(int)
     rng = np.random.default_rng(seed)
 
-    point = compute_metrics(y_true, y_score, threshold)
+    point = compute_metrics(y_true, y_score, threshold, y_pred=y_pred)
     metric_names = [k for k, v in point.items() if isinstance(v, float) or k in ("tp", "tn", "fp", "fn")]
 
     draws: Dict[str, list] = {name: [] for name in metric_names}
@@ -162,7 +180,8 @@ def bootstrap_metrics(
             idx = _stratified_resample(y_true, rng)
         else:
             idx = rng.integers(0, len(y_true), len(y_true))
-        sample = compute_metrics(y_true[idx], y_score[idx], threshold)
+        sample = compute_metrics(y_true[idx], y_score[idx], threshold,
+                                 y_pred=None if y_pred is None else y_pred[idx])
         for name in metric_names:
             draws[name].append(sample[name])
 
@@ -194,7 +213,7 @@ def bootstrap_metrics(
         # statistic is degenerate.
         try:
             bca_low, bca_high = _bca_interval(
-                y_true, y_score, threshold, name, estimate, finite, alpha
+                y_true, y_score, threshold, name, estimate, finite, alpha, y_pred=y_pred
             )
             results[name]["bca_low"] = bca_low
             results[name]["bca_high"] = bca_high
@@ -213,6 +232,7 @@ def _bca_interval(
     estimate: float,
     draws: np.ndarray,
     alpha: float,
+    y_pred: Optional[np.ndarray] = None,
 ) -> tuple[float, float]:
     """Bias-corrected and accelerated interval for one metric."""
     proportion_below = float((draws < estimate).mean())
@@ -226,7 +246,10 @@ def _bca_interval(
         keep = np.arange(len(y_true)) != i
         if len(np.unique(y_true[keep])) < 2:
             continue
-        jackknife.append(compute_metrics(y_true[keep], y_score[keep], threshold)[name])
+        jackknife.append(compute_metrics(
+            y_true[keep], y_score[keep], threshold,
+            y_pred=None if y_pred is None else y_pred[keep],
+        )[name])
     jackknife = np.asarray(jackknife, dtype=float)
     jackknife = jackknife[np.isfinite(jackknife)]
     if len(jackknife) < 2:
