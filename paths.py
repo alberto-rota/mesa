@@ -35,15 +35,42 @@ OVSEG_SUBDIR = "ovseg_predictions_pod_om"
 # Filename used for both the CT and its OV-Seg prediction.
 VOLUME_FILENAME = "CT_masked.nii.gz"
 
-# The three image inputs compared in the revision. "mask" is the original
-# published input; "ct" and "ctxmask" are the variants the reviewers asked for.
-INPUT_VARIANTS = ("mask", "ct", "ctxmask")
+# The image inputs compared in the revision. "mask" is the original published
+# input; "ct" and "ctxmask" are the variants the reviewers asked for. "maskoh"
+# (scale-preserving one-hot lesion) and "ctcrop" (scale-preserving plain CT)
+# use the fixed-FOV crop geometry defined in CROP_* below. "ct" vs "ctcrop"
+# isolates the effect of the scale fix; "ctcrop" vs "maskoh" isolates the
+# effect of the one-hot lesion encoding.
+INPUT_VARIANTS = ("mask", "ct", "ctxmask", "maskoh", "ctcrop")
 
 # Backbones compared in the ablation.
-BACKBONES = ("google-32", "dinov3-small", "dinov3-base", "dinov3-large")
+BACKBONES = ("google-32", "google-16", "dinov2-small", "dinov2-base",
+             "dinov3-small", "dinov3-base", "dinov3-large")
 
-# Target volume geometry, unchanged from the original pipeline.
+# Target volume geometry for the "mask"/"ct"/"ctxmask" variants, unchanged from
+# the original pipeline: every whole volume is resized into this fixed voxel
+# box. Note that this discards physical scale -- because patients' fields of
+# view vary widely, each is squashed by a different factor, so a 4 cm lesion
+# ends up a different pixel size in every patient.
 SPATIAL_SIZE = (224, 224, 256)
+
+# Scale-preserving, lesion-centered crop geometry for the "maskoh" variant
+# (revision item 1(a)+2). Instead of resizing the whole volume, the input is
+# resampled to a fixed isotropic spacing and then a fixed *physical* field of
+# view is cropped/padded around the lesion centroid. A 4 cm lesion is then 4 cm
+# for every patient -- the same physical space the radiomics baseline lives in.
+# The 336 x 336 x 432 mm field of view contains the union-of-disease bounding
+# box for essentially every patient (sampled cohort max extent 338 x 247 x
+# 400 mm); only the single most-extensive case touches the in-plane border.
+# In-plane stays 224 so slices feed the 224-pretrained backbones without any
+# position-embedding interpolation or per-slice resize.
+CROP_SPACING = (1.5, 1.5, 1.5)   # mm, isotropic
+CROP_SIZE = (224, 224, 288)      # voxels -> 336 x 336 x 432 mm field of view
+
+# OV-Seg label values in the raw prediction: pelvic/ovarian disease and omental
+# disease. Used to build the one-hot channels of the "maskoh" variant.
+LABEL_PELVIC = 1
+LABEL_OMENTAL = 9
 
 
 def patient_dir(year: int | str, patient_id: str) -> Path:
