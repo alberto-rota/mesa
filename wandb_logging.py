@@ -44,6 +44,17 @@ def log_epoch(run, epoch: int, train_loss: float, val_auc: float, lr: Optional[f
     run.log(payload)
 
 
+def log_val_target_score(run, val_target: dict) -> None:
+    """Log how close the validation-selected operating point comes to
+    clearing all five study targets (``evaluation.target_score``)."""
+    if run is None:
+        return
+    payload = {"val/composite_gap": val_target["total_gap"], "val/n_targets_met": val_target["n_met"]}
+    run.log(payload)
+    for key, value in payload.items():
+        run.summary[key] = value
+
+
 def log_test_results(
     run, y_true: np.ndarray, y_score: np.ndarray, threshold: float, bootstrap: dict,
     best_epoch: Optional[int] = None, best_val_auc: Optional[float] = None,

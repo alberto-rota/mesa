@@ -41,6 +41,48 @@ from sklearn.metrics import (
 DEFAULT_BOOTSTRAP = 2000
 DEFAULT_SEED = 42
 
+# The five simultaneous targets requested for this revision.
+DEFAULT_TARGETS = {
+    "roc_auc": 0.80,
+    "accuracy": 0.70,
+    "precision": 0.60,
+    "recall": 0.86,
+    "f1": 0.70,
+}
+
+# The image-only maskoh goal: a *balanced* operating point (recall and precision
+# both cleared at the same threshold), which is stricter on precision and looser
+# on recall than DEFAULT_TARGETS. Kept separate so changing the maskoh goal does
+# not perturb the main revision grid, which still ranks against DEFAULT_TARGETS.
+MASKOH_TARGETS = {
+    "roc_auc": 0.80,
+    "accuracy": 0.70,
+    "precision": 0.70,
+    "recall": 0.80,
+    "f1": 0.70,
+}
+
+
+def target_score(metrics: Dict[str, float], targets: Optional[Dict[str, float]] = None) -> Dict[str, float]:
+    """
+    Rank one set of point-estimate metrics against the study's target thresholds.
+
+    ``metrics`` is a plain {name: value} dict -- e.g. ``compute_metrics``'s
+    output, evaluated at a chosen threshold -- not a ``bootstrap_metrics``
+    dict. Meant to compare candidate architectures/hyperparameters on
+    validation only: a smaller ``total_gap`` means closer to clearing every
+    target *simultaneously*, which is the actual goal here. Maximizing AUC
+    alone can select a config with great discrimination but poor precision at
+    the recall floor the operating point needs to sit at.
+    """
+    targets = targets or DEFAULT_TARGETS
+    gaps = {name: max(0.0, threshold - metrics.get(name, 0.0)) for name, threshold in targets.items()}
+    return {
+        "n_met": sum(1 for gap in gaps.values() if gap == 0.0),
+        "total_gap": float(sum(gaps.values())),
+        "gaps": gaps,
+    }
+
 
 def compute_metrics(
     y_true: np.ndarray, y_score: np.ndarray, threshold: float = 0.5,
@@ -125,6 +167,42 @@ def recall_threshold(y_true: np.ndarray, y_score: np.ndarray, min_recall: float)
         # curve never gets there); fall back to the point closest to it.
         return float(thresholds[np.argmax(tpr)])
     return float(thresholds[feasible[0]])
+
+
+def target_threshold(
+    y_true: np.ndarray, y_score: np.ndarray,
+    targets: Optional[Dict[str, float]] = None,
+) -> float:
+    """
+    Threshold that comes closest to clearing every target at once, on validation.
+
+    Youden and the recall floor each optimise a single axis; when the goal is a
+    *balanced* point -- recall and precision both above a floor at the same
+    threshold -- neither is aligned with it. This scans every candidate
+    threshold and picks the one whose metrics clear the most targets, breaking
+    ties by the smallest total shortfall (``target_score``). Chosen on
+    validation only, exactly like the other thresholds here. Returns 0.5 when a
+    single class is present (no meaningful sweep).
+    """
+    y_true = np.asarray(y_true).ravel().astype(int)
+    y_score = np.asarray(y_score).ravel().astype(float)
+    if len(np.unique(y_true)) < 2:
+        return 0.5
+    # Midpoints between sorted unique scores are the only thresholds that change
+    # the confusion matrix; add the extremes so all-positive/all-negative are seen.
+    uniq = np.unique(y_score)
+    mids = (uniq[:-1] + uniq[1:]) / 2 if len(uniq) > 1 else uniq
+    candidates = np.concatenate([[0.0], mids, [1.0]])
+
+    best_thr, best_n_met, best_gap = 0.5, -1, np.inf
+    for thr in candidates:
+        score = target_score(compute_metrics(y_true, y_score, thr), targets)
+        # Prefer more targets met; break ties by the smaller total shortfall.
+        if score["n_met"] > best_n_met or (
+            score["n_met"] == best_n_met and score["total_gap"] < best_gap
+        ):
+            best_thr, best_n_met, best_gap = float(thr), score["n_met"], score["total_gap"]
+    return best_thr
 
 
 def _stratified_resample(y_true: np.ndarray, rng: np.random.Generator) -> np.ndarray:
