@@ -57,6 +57,7 @@ from sklearn.model_selection import StratifiedKFold, train_test_split
 from torch.utils.data import DataLoader
 
 import evaluation
+import losses
 import paths
 import pcs_dataset
 from baselines_tabular import build_models, correlation_filter, load_clinical_frame, load_radiomics_frame
@@ -162,11 +163,7 @@ def train_transformer_arm(
     model = PCSHead(run_config, datasets["train"].feature_dim).to(device)
 
     pos_weight = torch.tensor([datasets["train"].pos_weight()], device=device)
-    criterion = (
-        nn.BCEWithLogitsLoss(pos_weight=pos_weight)
-        if config["loss_function"] == "WBCE"
-        else nn.BCEWithLogitsLoss()
-    )
+    criterion = losses.build_criterion(config, pos_weight)
     optimizer = torch.optim.AdamW(model.parameters(), lr=config["learning_rate"], weight_decay=config["weight_decay"])
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=config["epochs"], eta_min=1e-8)
     accumulation = max(int(config.get("accumulation_steps", 1)), 1)

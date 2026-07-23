@@ -1,0 +1,17 @@
+
+=== search ranking (12 configs, by validation target score) ===
+rank  config                                    val n_met  val gap  val AUC  | test AUC test rec test prec  test f1
+   1  dinov3-base|auc0.5|wd3e-04                     3.33    0.063    0.863  |    0.819    0.798     0.573    0.665
+   2  dinov3-base|auc0.5|wd1e-03                     3.33    0.063    0.863  |    0.819    0.798     0.573    0.665
+   3  dinov3-base|auc1.0|wd3e-04                     3.33    0.063    0.861  |    0.817    0.810     0.584    0.674
+   4  dinov3-base|auc1.0|wd1e-03                     3.33    0.063    0.861  |    0.817    0.810     0.584    0.674
+   5  dinov3-base|auc0.0|wd3e-04                     2.00    0.118    0.861  |    0.820    0.821     0.559    0.665
+   6  dinov3-base|auc0.0|wd1e-03                     2.00    0.118    0.861  |    0.820    0.821     0.559    0.665
+   7  dinov3-small|auc0.0|wd3e-04                    2.00    0.195    0.829  |    0.771    0.845     0.523    0.646
+   8  dinov3-small|auc0.0|wd1e-03                    2.00    0.195    0.829  |    0.771    0.845     0.523    0.646
+   9  dinov3-small|auc1.0|wd3e-04                    2.00    0.220    0.825  |    0.767    0.845     0.516    0.641
+  10  dinov3-small|auc1.0|wd1e-03                    2.00    0.220    0.825  |    0.767    0.845     0.516    0.641
+  11  dinov3-small|auc0.5|wd3e-04                    2.00    0.220    0.825  |    0.766    0.845     0.516    0.641
+  12  dinov3-small|auc0.5|wd1e-03                    2.00    0.220    0.825  |    0.766    0.845     0.516    0.641
+
+winner (validation): dinov3-base|auc0.5|wd3e-04  override={'backbone': 'dinov3-base', 'auc_loss_weight': 0.5, 'weight_decay': 0.0003}

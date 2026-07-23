@@ -35,6 +35,7 @@ import yaml
 from torch.utils.data import DataLoader
 
 import evaluation
+import losses
 import paths
 import wandb_logging
 from feature_dataset import FeatureDataset
@@ -100,11 +101,21 @@ def train_arm(config: dict, variant: str, backbone: str, seed: int,
     use_clinical = config["clinical_features"]
 
     mode_suffix = "" if clinical_mode == "fixed" else f"__{clinical_mode}norm"
-    arm = f"{variant}__{backbone}__seed{seed}{mode_suffix}"
+    knob_suffix = ""
+    if config.get("pooling_type", "self_attn") != "self_attn":
+        knob_suffix += f"__pool-{config['pooling_type']}"
+    if config.get("fusion_type", "concat") != "concat":
+        knob_suffix += f"__fus-{config['fusion_type']}"
+    if config.get("loss_function", "WBCE") != "WBCE":
+        knob_suffix += f"__loss-{config['loss_function'].lower()}"
+    arm = f"{variant}__{backbone}__seed{seed}{mode_suffix}{knob_suffix}"
     run = wandb_logging.start_run(
         name=arm, config={**config, "variant": variant, "backbone": backbone,
                           "seed": seed, "clinical_mode": clinical_mode},
-        tags=["transformer", variant, backbone], enabled=use_wandb,
+        tags=["transformer", variant, backbone,
+              config.get("pooling_type", "self_attn"), config.get("fusion_type", "concat"),
+              config.get("loss_function", "WBCE")],
+        enabled=use_wandb,
     )
 
     run_config = dict(config)
@@ -112,11 +123,7 @@ def train_arm(config: dict, variant: str, backbone: str, seed: int,
     model = PCSHead(run_config, datasets["train"].feature_dim).to(device)
 
     pos_weight = torch.tensor([datasets["train"].pos_weight()], device=device)
-    criterion = (
-        nn.BCEWithLogitsLoss(pos_weight=pos_weight)
-        if config["loss_function"] == "WBCE"
-        else nn.BCEWithLogitsLoss()
-    )
+    criterion = losses.build_criterion(config, pos_weight)
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=config["learning_rate"], weight_decay=config["weight_decay"]
     )
@@ -182,6 +189,13 @@ def train_arm(config: dict, variant: str, backbone: str, seed: int,
     val_labels, val_probs, _ = infer(model, loaders["val"], device, use_clinical)
     threshold = evaluation.youden_threshold(val_labels, val_probs)
 
+    # How close this arm comes to clearing all five study targets, at its own
+    # validation-selected threshold -- computed on validation only, so this is
+    # safe to use for ranking candidate architectures without touching test.
+    val_point_metrics = evaluation.compute_metrics(val_labels, val_probs, threshold)
+    val_target = evaluation.target_score(val_point_metrics)
+    wandb_logging.log_val_target_score(run, val_target)
+
     test_labels, test_probs, test_ids = infer(model, loaders["test"], device, use_clinical)
     bootstrap = evaluation.bootstrap_metrics(
         test_labels, test_probs, threshold=threshold,
@@ -225,6 +239,7 @@ def train_arm(config: dict, variant: str, backbone: str, seed: int,
         "class_counts_train": datasets["train"].class_counts(),
         "pos_weight": datasets["train"].pos_weight(),
         "clinical_normalizer": normalizer.to_dict() if normalizer else None,
+        "val_target_score": val_target,
         "metrics": bootstrap,
         "history": history,
     }
@@ -245,6 +260,20 @@ def main() -> None:
         help="'fixed' (correct, train-only cohort stats) or 'legacy' (reproduces "
              "the original per-patient normalization bug, for comparison only).",
     )
+    parser.add_argument(
+        "--pooling-type", default=None, choices=["self_attn", "multihead", "gated_mil"],
+        help="Slice-aggregation strategy. Overrides the config value; default is the "
+             "config's value or 'self_attn' (the published architecture) if unset.",
+    )
+    parser.add_argument(
+        "--fusion-type", default=None, choices=["concat", "film"],
+        help="How clinical features combine with pooled image features. Overrides "
+             "the config value; default is the config's value or 'concat' if unset.",
+    )
+    parser.add_argument(
+        "--loss-function", default=None, choices=["WBCE", "focal"],
+        help="Training loss. Overrides the config value.",
+    )
     parser.add_argument("--output-dir", default=None)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--wandb", dest="wandb", action="store_true", default=True)
@@ -255,6 +284,12 @@ def main() -> None:
         config = yaml.safe_load(handle)
     if args.epochs is not None:
         config["epochs"] = args.epochs
+    if args.pooling_type is not None:
+        config["pooling_type"] = args.pooling_type
+    if args.fusion_type is not None:
+        config["fusion_type"] = args.fusion_type
+    if args.loss_function is not None:
+        config["loss_function"] = args.loss_function
 
     output_dir = Path(args.output_dir) if args.output_dir else paths.RESULTS_ROOT / "arms"
     print(f"Training {args.variant} / {args.backbone} (seed {args.seed}, "

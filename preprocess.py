@@ -55,6 +55,98 @@ MASK_TRANSFORM = Compose([
     Resize(spatial_size=paths.SPATIAL_SIZE, mode="nearest"),
 ])
 
+# Scale-preserving resampling for the "maskoh" variant. Unlike the transforms
+# above, there is no Resize: the volume is resampled to a fixed isotropic
+# spacing and a fixed *physical* field of view is then cropped around the lesion
+# (see crop_around and build_maskoh). This preserves absolute size across
+# patients. CT is interpolated smoothly; the label map uses nearest neighbour.
+CROP_CT_SPACING = Spacing(pixdim=paths.CROP_SPACING, mode="trilinear")
+CROP_MASK_SPACING = Spacing(pixdim=paths.CROP_SPACING, mode="nearest")
+
+
+def crop_around(volume: torch.Tensor, center, size) -> torch.Tensor:
+    """
+    Crop a fixed-size box from a channel-first volume, padding out-of-bounds
+    regions with zeros.
+
+    Args:
+        volume: [C, X, Y, Z].
+        center: (cx, cy, cz) voxel coordinates the box is centered on.
+        size:   (sx, sy, sz) box size in voxels.
+    Returns:
+        [C, sx, sy, sz]. If the box extends past a border the shortfall is
+        zero-padded, so the lesion stays centered rather than being shifted
+        inward.
+    """
+    out = torch.zeros((volume.shape[0], *size), dtype=volume.dtype)
+    src, dst = [slice(None)], [slice(None)]  # keep every channel
+    for axis in range(3):
+        c = int(round(float(center[axis])))
+        extent = size[axis]
+        dim = volume.shape[axis + 1]
+        start = c - extent // 2
+        src_start, src_end = max(start, 0), min(start + extent, dim)
+        dst_start = src_start - start
+        src.append(slice(src_start, src_end))
+        dst.append(slice(dst_start, dst_start + (src_end - src_start)))
+    out[tuple(dst)] = volume[tuple(src)]
+    return out
+
+
+def crop_ct_and_mask(ct_nii: str, seg_nii: str) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Resample CT and OV-Seg to a fixed isotropic spacing and crop a fixed
+    physical field of view around the lesion centroid.
+
+    Shared by the two scale-preserving variants ("maskoh" and "ctcrop") so the
+    (expensive) resampling runs once when both are requested. Returns the
+    cropped CT and rounded label map, each ``[1, *paths.CROP_SIZE]``.
+    """
+    ct = to_plain(CROP_CT_SPACING(load_volume(ct_nii)))       # [1, X, Y, Z]
+    mask = to_plain(CROP_MASK_SPACING(load_volume(seg_nii))).round()
+
+    lesion = mask > 0
+    if lesion.any():
+        coords = torch.nonzero(lesion[0], as_tuple=False).float()  # [N, 3]
+        center = coords.mean(dim=0)
+    else:
+        # Empty OV-Seg mask (e.g. IEO201866): fall back to the volume center so
+        # the crop is still well-defined rather than erroring out.
+        center = torch.tensor([d / 2 for d in mask.shape[1:]])
+
+    return (
+        crop_around(ct, center, paths.CROP_SIZE),
+        crop_around(mask, center, paths.CROP_SIZE),
+    )
+
+
+def build_maskoh(ct_crop: torch.Tensor, mask_crop: torch.Tensor) -> tuple[torch.Tensor, dict]:
+    """
+    Build the scale-preserving, one-hot lesion input from a cropped CT and
+    label map (see ``crop_ct_and_mask``). Three channels are stacked:
+
+        0: pelvic/ovarian disease  (OV-Seg label == LABEL_PELVIC)
+        1: omental disease         (OV-Seg label == LABEL_OMENTAL)
+        2: CT intensity within the lesion (masked CT, already in [0, 1])
+
+    Feeding the label map as one-hot channels removes the artifact of the
+    original "mask" input, where label 9 (omental) entered the network as an
+    intensity nine times that of label 1 (pelvic). The third channel reuses the
+    RGB slot the backbone would otherwise fill by replicating a single channel,
+    adding the intra-lesion CT texture that the one-hot maps cannot carry.
+    """
+    pelvic = (mask_crop == paths.LABEL_PELVIC).float()
+    omental = (mask_crop == paths.LABEL_OMENTAL).float()
+    ct_in_lesion = (ct_crop * (mask_crop > 0)).clamp(0.0, 1.0)
+    onehot = torch.cat([pelvic, omental, ct_in_lesion], dim=0)  # [3, X, Y, Z]
+
+    stats = {
+        "pelvic_voxels": int(pelvic.sum()),
+        "omental_voxels": int(omental.sum()),
+        "lesion_voxels": int((mask_crop > 0).sum()),
+    }
+    return onehot, stats
+
 
 def load_volume(nifti_path: str) -> MetaTensor:
     """Load a NIfTI file as a channel-first MetaTensor carrying its affine."""
@@ -102,6 +194,21 @@ def process_patient(patient: dict, variants: tuple[str, ...], overwrite: bool) -
     if "ctxmask" in wanted:
         lesion = (mask_tensor > 0).float()
         torch.save((ct_tensor * lesion).half(), destination / "ctxmask.pth")
+
+    # The scale-preserving variants ("maskoh", "ctcrop") share a resample+crop
+    # (see crop_ct_and_mask) that is distinct from the resize-based tensors
+    # above, so it is computed once here when either is requested.
+    if {"maskoh", "ctcrop"} & set(wanted):
+        ct_crop, mask_crop = crop_ct_and_mask(patient["ct_nii"], patient["seg_nii"])
+        if "ctcrop" in wanted:
+            torch.save(ct_crop.half(), destination / "ctcrop.pth")
+            stats["ctcrop_max"] = round(float(ct_crop.max()), 4)
+        if "maskoh" in wanted:
+            onehot, maskoh_stats = build_maskoh(ct_crop, mask_crop)
+            torch.save(onehot.half(), destination / "maskoh.pth")
+            stats.update({f"maskoh_{k}": v for k, v in maskoh_stats.items()})
+        if mask_tensor is None:
+            stats["lesion_voxels"] = int((mask_crop > 0).sum())
 
     if mask_tensor is not None:
         stats["lesion_voxels"] = int((mask_tensor > 0).sum())

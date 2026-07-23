@@ -134,52 +134,130 @@ class VolumeProcessor(nn.Module):
     def forward(self, x: torch.Tensor, num_slices: int) -> torch.Tensor:
         """
         Args:
-            x: Slices of shape [B*S, 1, H, W].
+            x: Slices of shape [B*S, C, H, W]. C is 1 for the intensity inputs
+                ("mask"/"ct"/"ctxmask") or 3 for the one-hot "maskoh" input.
             num_slices: Slices per volume, used to normalise volume-wise.
         Returns:
             Tensor of shape [B*S, 3, H, W].
         """
-        batch_slices = x.shape[0]
+        batch_slices, channels, height, width = x.shape
         batch_size = batch_slices // num_slices
 
-        # Min-max normalise across each whole volume rather than per slice.
-        volumes = x.reshape(batch_size, num_slices, x.shape[2], x.shape[3])
-        flat = volumes.reshape(batch_size, -1)
-        minimum = flat.min(dim=1)[0].view(batch_size, 1, 1, 1)
-        maximum = flat.max(dim=1)[0].view(batch_size, 1, 1, 1)
-        volumes = (volumes - minimum) / (maximum - minimum + 1e-6)
+        if channels == 1:
+            # Single-channel intensity input: min-max normalise across each
+            # whole volume (not per slice), then replicate to RGB.
+            volumes = x.reshape(batch_size, num_slices, height, width)
+            flat = volumes.reshape(batch_size, -1)
+            minimum = flat.min(dim=1)[0].view(batch_size, 1, 1, 1)
+            maximum = flat.max(dim=1)[0].view(batch_size, 1, 1, 1)
+            volumes = (volumes - minimum) / (maximum - minimum + 1e-6)
+            x = volumes.reshape(batch_slices, 1, height, width).repeat(1, 3, 1, 1)
+        elif channels == 3:
+            # Already-scaled multi-channel input: one-hot lesion classes in
+            # {0, 1} plus masked CT in [0, 1]. No min-max (it would rescale the
+            # binary channels by the CT range) and no replication.
+            pass
+        else:
+            raise ValueError(f"VolumeProcessor expects 1 or 3 channels, got {channels}")
 
-        x = volumes.reshape(batch_slices, 1, x.shape[2], x.shape[3])
-        x = x.repeat(1, 3, 1, 1)
         return (x - self.mean) / self.std
 
 
 class AttentionPooling(nn.Module):
-    """Self-attention across slices, followed by mean pooling."""
+    """
+    Aggregates per-slice features [B, S, D] into one pooled vector [B, D'].
 
-    def __init__(self, input_dim: int, dropout_rate: float, attention_resc: int = 1):
+    Three interchangeable pooling strategies, selected by ``pooling_type``:
+
+    * ``"self_attn"`` (default, unchanged from the published architecture):
+      self-attention across slices followed by mean pooling. Scores are scaled
+      by ``sqrt(D)`` (the *input* width, not the projected width) -- that was
+      the original arithmetic and is kept exactly as-is so this remains the
+      published configuration bit-for-bit.
+    * ``"multihead"``: the same self-attention, but actually split across
+      ``num_heads`` heads (the published config always carried a ``num_heads``
+      key that nothing read). Standard scaled dot-product attention, scaled by
+      ``sqrt(head_dim)``.
+    * ``"gated_mil"``: gated-attention multiple-instance-learning pooling
+      (Ilse et al., 2018) -- a single learned context scores each slice via
+      ``tanh(Vx) * sigmoid(Ux)``, softmax-normalised over slices, then a
+      weighted sum (no separate mean-pool step, no dimensionality reduction).
+      A genuinely different inductive bias from self-attention + mean, meant
+      for exactly this "many instances, one bag label" setting.
+    """
+
+    def __init__(
+        self, input_dim: int, dropout_rate: float, attention_resc: int = 1,
+        pooling_type: str = "self_attn", num_heads: int = 4,
+    ):
         super().__init__()
-        self.query = nn.Linear(input_dim, input_dim // attention_resc)
-        self.key = nn.Linear(input_dim, input_dim // attention_resc)
-        self.value = nn.Linear(input_dim, input_dim // attention_resc)
+        self.pooling_type = pooling_type
         self.norm = nn.LayerNorm(input_dim)
         self.drop = nn.Dropout(dropout_rate)
-        self.output_dim = input_dim // attention_resc
+
+        if pooling_type in ("self_attn", "multihead"):
+            proj_dim = input_dim // attention_resc
+            self.num_heads = num_heads if pooling_type == "multihead" else 1
+            if pooling_type == "multihead" and proj_dim % self.num_heads != 0:
+                raise ValueError(
+                    f"attention_resc={attention_resc} leaves proj_dim={proj_dim} not "
+                    f"divisible by num_heads={self.num_heads}"
+                )
+            self.query = nn.Linear(input_dim, proj_dim)
+            self.key = nn.Linear(input_dim, proj_dim)
+            self.value = nn.Linear(input_dim, proj_dim)
+            self.output_dim = proj_dim
+        elif pooling_type == "gated_mil":
+            hidden = max(input_dim // attention_resc, 8)
+            self.attn_v = nn.Linear(input_dim, hidden)
+            self.attn_u = nn.Linear(input_dim, hidden)
+            self.attn_w = nn.Linear(hidden, 1)
+            self.output_dim = input_dim
+        else:
+            raise ValueError(f"Unknown pooling_type {pooling_type!r}")
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Args:
             x: Slice features of shape [B, S, D].
         Returns:
-            pooled: [B, D // attention_resc]
-            weights: [B, S, S] attention map, retained for the XAI analysis.
+            pooled: [B, D'] (D' = self.output_dim).
+            weights: [B, S, S] attention map, retained for the XAI analysis
+                (for "multihead", averaged across heads; for "gated_mil", the
+                per-slice weight broadcast across the S dimension, so callers
+                expecting a square map keep working unchanged).
         """
         x = self.norm(x)
-        q, k, v = self.query(x), self.key(x), self.value(x)
-        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(x.size(-1))
+        batch, seq_len, _ = x.shape
+
+        if self.pooling_type in ("self_attn", "multihead"):
+            q, k, v = self.query(x), self.key(x), self.value(x)
+            if self.pooling_type == "multihead":
+                head_dim = self.output_dim // self.num_heads
+
+                def split(t: torch.Tensor) -> torch.Tensor:
+                    return t.view(batch, seq_len, self.num_heads, head_dim).transpose(1, 2)
+
+                qh, kh, vh = split(q), split(k), split(v)
+                scores = torch.matmul(qh, kh.transpose(-2, -1)) / math.sqrt(head_dim)
+                weights = self.drop(F.softmax(scores, dim=-1))
+                pooled = torch.matmul(weights, vh).transpose(1, 2).reshape(batch, seq_len, self.output_dim)
+                pooled = pooled.mean(dim=1)
+                attn_map = weights.mean(dim=1)
+            else:
+                scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(x.size(-1))
+                weights = self.drop(F.softmax(scores, dim=-1))
+                pooled = torch.matmul(weights, v).mean(dim=1)
+                attn_map = weights
+            return pooled, attn_map
+
+        # gated_mil
+        gate = torch.tanh(self.attn_v(x)) * torch.sigmoid(self.attn_u(x))
+        scores = self.attn_w(gate).squeeze(-1)  # [B, S]
         weights = self.drop(F.softmax(scores, dim=-1))
-        pooled = torch.matmul(weights, v).mean(dim=1)
-        return pooled, weights
+        pooled = torch.einsum("bs,bsd->bd", weights, x)
+        attn_map = weights.unsqueeze(1).expand(-1, seq_len, -1)
+        return pooled, attn_map
 
 
 class ClinicalDataEncoder(nn.Module):
@@ -199,10 +277,40 @@ class ClinicalDataEncoder(nn.Module):
         return self.encoder(x)
 
 
+class FiLMClinicalFusion(nn.Module):
+    """
+    FiLM fusion (Perez et al., 2018): clinical variables modulate the pooled
+    image features via a learned per-feature scale and shift, instead of just
+    riding alongside them through concatenation.
+
+    ``to_gamma``/``to_beta`` are zero-initialised so the layer starts as the
+    identity (``pooled * 1 + 0``) and only learns to modulate as training
+    progresses, rather than perturbing the pooled features from step one.
+    """
+
+    def __init__(self, clinical_dim: int, encoding_dim: int, pooled_dim: int):
+        super().__init__()
+        self.encoder = ClinicalDataEncoder(clinical_dim, encoding_dim)
+        self.to_gamma = nn.Linear(encoding_dim, pooled_dim)
+        self.to_beta = nn.Linear(encoding_dim, pooled_dim)
+        nn.init.zeros_(self.to_gamma.weight)
+        nn.init.zeros_(self.to_gamma.bias)
+        nn.init.zeros_(self.to_beta.weight)
+        nn.init.zeros_(self.to_beta.bias)
+        self.output_dim = pooled_dim + encoding_dim
+
+    def forward(self, pooled: torch.Tensor, clinical_features: torch.Tensor) -> torch.Tensor:
+        embedding = self.encoder(clinical_features)
+        gamma = self.to_gamma(embedding)
+        beta = self.to_beta(embedding)
+        modulated = pooled * (1 + gamma) + beta
+        return torch.cat([modulated, embedding], dim=1)
+
+
 class PCSHead(nn.Module):
     """
     The trainable part of the model: attention pooling, optional clinical
-    encoder, and the MLP classifier.
+    fusion, and the MLP classifier.
 
     Operates on precomputed slice features, so it is shared by the end-to-end
     model and by training runs that read from the feature cache.
@@ -212,17 +320,30 @@ class PCSHead(nn.Module):
         super().__init__()
         dropout = config["dropout"]
         self.use_clinical = config["clinical_features"]
+        self.fusion_type = config.get("fusion_type", "concat")
 
-        self.attention_pool = AttentionPooling(input_dim, dropout, config["attention_resc"])
+        self.attention_pool = AttentionPooling(
+            input_dim, dropout, config["attention_resc"],
+            pooling_type=config.get("pooling_type", "self_attn"),
+            num_heads=config.get("num_heads", 4),
+        )
         pooled_dim = self.attention_pool.output_dim
 
-        if self.use_clinical:
+        self.clinical_encoder = None
+        self.fusion = None
+        if self.use_clinical and self.fusion_type == "film":
+            self.fusion = FiLMClinicalFusion(
+                config["clinical_input_dim"], config["clinical_encoding_dim"], pooled_dim
+            )
+            combined_dim = self.fusion.output_dim
+        elif self.use_clinical and self.fusion_type == "concat":
             self.clinical_encoder = ClinicalDataEncoder(
                 config["clinical_input_dim"], config["clinical_encoding_dim"]
             )
             combined_dim = pooled_dim + config["clinical_encoding_dim"]
+        elif self.use_clinical:
+            raise ValueError(f"Unknown fusion_type {self.fusion_type!r}")
         else:
-            self.clinical_encoder = None
             combined_dim = pooled_dim
 
         # The original head divides the width by 2, 8 and 32 in sequence. Those
@@ -254,7 +375,10 @@ class PCSHead(nn.Module):
         if self.use_clinical:
             if clinical_features is None:
                 raise ValueError("clinical_features required but not provided")
-            combined = torch.cat([pooled, self.clinical_encoder(clinical_features)], dim=1)
+            if self.fusion is not None:
+                combined = self.fusion(pooled, clinical_features)
+            else:
+                combined = torch.cat([pooled, self.clinical_encoder(clinical_features)], dim=1)
         else:
             combined = pooled
         return self.classifier(combined), attention, pooled
@@ -273,7 +397,10 @@ class Vit_Classifier(nn.Module):
         self.config = config
         self.backbone_name = config["feature_extractor"]
         self.slice_chunk = slice_chunk
-        self.max_slices = 256
+        # Large enough for both the 256-slice resize variants and the deeper
+        # "maskoh" crop (paths.CROP_SIZE[2]); the actual limit is memory, which
+        # the chunked loop in encode() handles.
+        self.max_slices = 512
 
         self.feature_extractor = load_backbone(self.backbone_name)
         self.volume_processor = VolumeProcessor(self.backbone_name)
@@ -282,8 +409,8 @@ class Vit_Classifier(nn.Module):
     def _validate_input(self, images: torch.Tensor) -> None:
         if images.dim() != 5:
             raise ValueError(f"Expected 5D input (B,C,H,W,S), got {images.dim()}D")
-        if images.size(1) != 1:
-            raise ValueError(f"Expected 1 channel, got {images.size(1)}")
+        if images.size(1) not in (1, 3):
+            raise ValueError(f"Expected 1 or 3 channels, got {images.size(1)}")
         if images.size(-1) > self.max_slices:
             raise ValueError(f"Max slices exceeded: {images.size(-1)} > {self.max_slices}")
 
@@ -292,14 +419,14 @@ class Vit_Classifier(nn.Module):
         Run the frozen backbone over every slice.
 
         Args:
-            images: Volume batch [B, 1, H, W, S].
+            images: Volume batch [B, C, H, W, S] (C is 1 or 3).
         Returns:
             Slice features [B, S, D].
         """
         self._validate_input(images)
-        batch_size, _, height, width, num_slices = images.shape
+        batch_size, channels, height, width, num_slices = images.shape
 
-        slices = images.permute(0, 4, 1, 2, 3).reshape(-1, 1, height, width)
+        slices = images.permute(0, 4, 1, 2, 3).reshape(-1, channels, height, width)
         slices = self.volume_processor(slices, num_slices)
 
         # Chunked so that patch-16 backbones fit in a 20 GB MIG slice.

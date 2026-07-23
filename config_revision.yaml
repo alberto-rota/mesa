@@ -9,7 +9,15 @@ attention_resc: 2
 clinical_encoding_dim: 4
 clinical_features: true
 dropout: 0.25
-num_heads: 4
+num_heads: 4        # only read when pooling_type: multihead
+
+# New, ablation-only knobs (added for the AUC/recall/precision push). Default
+# values below reproduce the published architecture exactly; override with
+# train_head.py's --pooling-type / --fusion-type / --loss-function for the
+# ablation grid rather than editing this file per arm.
+pooling_type: self_attn    # self_attn (published) | multihead | gated_mil
+fusion_type: concat        # concat (published) | film
+focal_gamma: 2.0           # only read when loss_function: focal
 
 # clinical_input_dim is now derived at runtime from the dataset rather than
 # hardcoded to 4: the four clinical variables are accompanied by four

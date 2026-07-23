@@ -59,7 +59,7 @@ def extract_one(variant: str, backbone: str, device: torch.device,
         volume_path = paths.cache_dir(patient["patient_id"]) / f"{variant}.pth"
         volume = torch.load(volume_path, map_location="cpu", mmap=True).float()
 
-        # [1, H, W, S] -> [S, 1, H, W]
+        # [C, H, W, S] -> [S, C, H, W]  (C is 1 for mask/ct/ctxmask, 3 for maskoh)
         slices = volume.permute(3, 0, 1, 2).to(device, non_blocking=True)
         num_slices = slices.shape[0]
         slices = processor(slices, num_slices)
